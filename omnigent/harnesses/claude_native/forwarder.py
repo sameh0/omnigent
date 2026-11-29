@@ -104,6 +104,11 @@ _INVOCATION_SETTINGS_FILE = "claude-settings.json"
 # Keep child-history requests below the server's 10 MiB API ceiling to bound
 # per-request latency and retry cost while still accommodating large events.
 MAX_SUBAGENT_EVENT_BATCH_BYTES = 5 * 1024 * 1024
+# Pack child-history batches far below that ceiling. On a slow uplink
+# (~100 KB/s) a multi-MiB body cannot finish inside its timeout, so each retry
+# re-sends the whole body and the backlog saturates the link. A single item
+# larger than this still travels alone, up to MAX_SUBAGENT_EVENT_BATCH_BYTES.
+_SUBAGENT_BATCH_TARGET_BYTES = 512 * 1024
 # Keep preview batches small so live text does not monopolize the server.
 _MAX_DELTA_BATCH_EVENTS = 32
 _MAX_DELTA_BATCH_BYTES = 256 * 1024
@@ -198,13 +203,20 @@ _POST_TIMEOUT_S = 10.0
 # A child-history POST carries up to 100 items and can outlast the live lane's
 # budget; that lane runs off the latency-sensitive path, so it gets more room.
 _SUBAGENT_POST_TIMEOUT_S = 30.0
+# Worst-case uplink a child-history POST is sized for: a body gets at least
+# _SUBAGENT_POST_TIMEOUT_S, plus the time it needs at this rate, so a large
+# body on a slow link completes instead of timing out and being re-sent.
+_SUBAGENT_POST_MIN_THROUGHPUT_BPS = 32 * 1024
 # A failed external_session_id mirror PATCH backs off (doubling, capped): the
 # mirror runs inline before transcript forwarding, so retrying every poll would
 # stall live output behind each timed-out PATCH.
 _EXTERNAL_SESSION_ID_RETRY_BASE_S = 5.0
 _EXTERNAL_SESSION_ID_RETRY_MAX_S = 120.0
 _MAX_SEEN_SOURCE_IDS = 2000
-_SUBAGENT_FORWARD_CONCURRENCY = 8
+# Child-history posts drain one at a time: parallel posts split a slow uplink
+# between them so none finishes inside its timeout, and every timed-out
+# request leaves its unsent bytes queued in the kernel, starving the live lane.
+_SUBAGENT_FORWARD_CONCURRENCY = 1
 # A batch gets a bounded number of attempts before it is split into
 # source-keyed individual posts. Individual transient failures stay pending
 # at the durable cursor so a temporary outage cannot lose child history.
@@ -2319,7 +2331,7 @@ def _partition_subagent_batches(
         separator_bytes = 1 if current else 0
         if current and (
             len(current) >= MAX_SESSION_EVENT_BATCH_EVENTS
-            or current_bytes + separator_bytes + event_bytes > MAX_SUBAGENT_EVENT_BATCH_BYTES
+            or current_bytes + separator_bytes + event_bytes > _SUBAGENT_BATCH_TARGET_BYTES
         ):
             batches.append(current)
             current = [entry]
@@ -2379,6 +2391,17 @@ def _pending_items_from_records(
     return pending, safe_offset
 
 
+def _subagent_post_timeout(body_bytes: int) -> httpx.Timeout:
+    """Timeout for a child-history POST, scaled to its body size.
+
+    :param body_bytes: Encoded request body size, e.g. ``524288``.
+    :returns: A timeout of at least ``_SUBAGENT_POST_TIMEOUT_S`` that also
+        covers sending the body at ``_SUBAGENT_POST_MIN_THROUGHPUT_BPS``.
+    """
+    seconds = _SUBAGENT_POST_TIMEOUT_S + body_bytes / _SUBAGENT_POST_MIN_THROUGHPUT_BPS
+    return httpx.Timeout(seconds, connect=_POST_TIMEOUT_S)
+
+
 async def _post_external_conversation_item_batch(
     client: httpx.AsyncClient,
     *,
@@ -2395,6 +2418,7 @@ async def _post_external_conversation_item_batch(
         f"/v1/sessions/{session_id}/events",
         content=encoded,
         headers={"content-type": "application/json"},
+        timeout=_subagent_post_timeout(len(encoded)),
     )
     response.raise_for_status()
     try:

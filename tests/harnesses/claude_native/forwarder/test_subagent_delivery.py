@@ -1150,8 +1150,12 @@ async def test_subagent_cleanup_swallows_finished_worker_failure(
 
 
 @pytest.mark.asyncio
-async def test_subagent_history_drains_eight_children_concurrently(tmp_path: Path) -> None:
-    """Independent child conversations are concurrent while each stays ordered."""
+async def test_subagent_history_drains_one_child_at_a_time(tmp_path: Path) -> None:
+    """Child backlogs drain serially so a slow uplink is never split between posts.
+
+    Parallel posts share the link until none finishes inside its timeout; each
+    timed-out request then leaves its unsent bytes queued and is re-sent.
+    """
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
     transcript_path = tmp_path / "session.jsonl"
@@ -1184,7 +1188,7 @@ async def test_subagent_history_drains_eight_children_concurrently(tmp_path: Pat
 
     active = 0
     maximum_active = 0
-    release = asyncio.Event()
+    posted_children: set[str] = set()
 
     async def handler(request: httpx.Request) -> httpx.Response:
         nonlocal active, maximum_active
@@ -1193,10 +1197,11 @@ async def test_subagent_history_drains_eight_children_concurrently(tmp_path: Pat
             return httpx.Response(202, json={})
         active += 1
         maximum_active = max(maximum_active, active)
-        if active == 8:
-            release.set()
+        posted_children.add(request.url.path.split("/")[3])
         try:
-            await release.wait()
+            # Yield so any concurrently scheduled post would overlap this one.
+            for _ in range(5):
+                await asyncio.sleep(0)
         finally:
             active -= 1
         return httpx.Response(
@@ -1221,7 +1226,8 @@ async def test_subagent_history_drains_eight_children_concurrently(tmp_path: Pat
             ),
             timeout=3.0,
         )
-    assert maximum_active == 8
+    assert maximum_active == 1
+    assert posted_children == {f"conv_child_{index}" for index in range(16)}
 
 
 @pytest.mark.asyncio
@@ -1561,3 +1567,87 @@ async def test_timed_out_batch_is_split_not_dropped(
     updated = checkpoint.state.subagents["split"]
     assert updated.byte_offset == 30
     assert updated.seen_source_ids == tuple(item.source_id for item in items)
+
+
+def _pending_output(index: int, text: str) -> forwarder._PendingSubagentItem:
+    return forwarder._PendingSubagentItem(
+        item=ClaudeTranscriptItem(
+            source_id=f"slow-{index}",
+            item_type="function_call_output",
+            data={"call_id": f"toolu_slow_{index}", "output": text},
+            response_id="resp_slow",
+        ),
+        checkpoint_after=index + 1,
+    )
+
+
+def test_subagent_batches_pack_to_the_slow_uplink_target() -> None:
+    """Batches stay near the packing target instead of the 5 MiB ceiling."""
+    assert forwarder._SUBAGENT_BATCH_TARGET_BYTES < forwarder.MAX_SUBAGENT_EVENT_BATCH_BYTES
+    items = [_pending_output(index, "x" * 200_000) for index in range(10)]
+
+    batches = forwarder._partition_subagent_batches(items)
+
+    assert [len(batch) for batch in batches] == [2, 2, 2, 2, 2]
+    for batch in batches:
+        assert (
+            len(forwarder._encoded_subagent_batch(batch)) <= forwarder._SUBAGENT_BATCH_TARGET_BYTES
+        )
+
+
+def test_subagent_item_above_target_still_travels_whole() -> None:
+    """An item between the target and the ceiling is sent alone, untruncated."""
+    text = "y" * (2 * forwarder._SUBAGENT_BATCH_TARGET_BYTES)
+
+    batches = forwarder._partition_subagent_batches(
+        [_pending_output(0, "ok"), _pending_output(1, text), _pending_output(2, "ok")]
+    )
+
+    assert [len(batch) for batch in batches] == [1, 1, 1]
+    assert batches[1][0].item.data["output"] == text
+
+
+def test_subagent_post_timeout_scales_with_body_size() -> None:
+    """Small bodies get the base timeout; large ones get time to upload."""
+    small = forwarder._subagent_post_timeout(1024)
+    large = forwarder._subagent_post_timeout(forwarder.MAX_SUBAGENT_EVENT_BATCH_BYTES)
+
+    assert small.write is not None and large.write is not None
+    assert (
+        forwarder._SUBAGENT_POST_TIMEOUT_S <= small.write < forwarder._SUBAGENT_POST_TIMEOUT_S + 1
+    )
+    expected = (
+        forwarder._SUBAGENT_POST_TIMEOUT_S
+        + forwarder.MAX_SUBAGENT_EVENT_BATCH_BYTES / forwarder._SUBAGENT_POST_MIN_THROUGHPUT_BPS
+    )
+    assert large.write == pytest.approx(expected)
+    assert large.read == pytest.approx(expected)
+    assert large.connect == forwarder._POST_TIMEOUT_S
+
+
+@pytest.mark.asyncio
+async def test_subagent_batch_post_uses_size_scaled_timeout() -> None:
+    """The batch POST overrides the client's flat timeout with a scaled one."""
+    seen: list[dict[str, float | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"])
+        body = json.loads(request.content)
+        return httpx.Response(200, json=[{"item_id": f"item_{i}"} for i in range(len(body))])
+
+    items = [_pending_output(index, "z" * 100_000) for index in range(3)]
+    async with httpx.AsyncClient(
+        base_url="http://server",
+        transport=httpx.MockTransport(handler),
+        timeout=httpx.Timeout(forwarder._SUBAGENT_POST_TIMEOUT_S),
+    ) as client:
+        await forwarder._post_external_conversation_item_batch(
+            client, session_id="conv_child", items=items
+        )
+
+    body_bytes = len(forwarder._encoded_subagent_batch(items))
+    assert len(seen) == 1
+    assert seen[0]["write"] == pytest.approx(
+        forwarder._SUBAGENT_POST_TIMEOUT_S
+        + body_bytes / forwarder._SUBAGENT_POST_MIN_THROUGHPUT_BPS
+    )
