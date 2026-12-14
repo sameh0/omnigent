@@ -160,6 +160,8 @@ function loadNavigationHarness({
   ensureSession = async (_ses, origin) => origin,
   normalizeServer = (url) => url,
   expandWorkspace = async (url) => url,
+  // Which origins count as Databricks hosts; the real rule by default.
+  isDatabricksHost = urlHelpers.isDatabricksOAuthServerUrl,
   realBrowserRegistry = false,
   arcaPath = null,
   arcaResult = { ok: true, alreadyRunning: false },
@@ -196,6 +198,8 @@ function loadNavigationHarness({
   refusedChords = [],
   // macOS user defaults the shell reads, e.g. { DeveloperMode: true }.
   userDefaults = null,
+  // A createWorkspaceSshForwards() result to use instead of real SSH forwards.
+  workspaceSshForwards = null,
 } = {}) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-navigation-test-"));
   if (savedServerUrl) {
@@ -545,6 +549,7 @@ function loadNavigationHarness({
       ...urlHelpers,
       normalizeUrl: normalizeServer,
       expandDatabricksWorkspaceUrl: expandWorkspace,
+      isDatabricksOAuthServerUrl: isDatabricksHost,
       fetchServerManifest: async (url) => {
         calls.manifests.push(url);
         return manifest;
@@ -743,6 +748,8 @@ function loadNavigationHarness({
     },
     "./hostIdentity": {
       ...require("../src/hostIdentity"),
+      isHostThisMachine: (input) =>
+        require("../src/hostIdentity").isHostThisMachine(input, localHostCli),
       createHostThisMachineChecker: () =>
         require("../src/hostIdentity").createHostThisMachineChecker({
           cli: localHostCli,
@@ -772,6 +779,12 @@ function loadNavigationHarness({
 
   if (desktopOpenServer) {
     localRequires["./desktopOpenServer"] = { startDesktopOpenServer: desktopOpenServer };
+  }
+
+  if (workspaceSshForwards) {
+    localRequires["./workspaceSshForwards"] = {
+      createWorkspaceSshForwards: () => workspaceSshForwards,
+    };
   }
 
   if (sshPreviewVerification) {
@@ -929,7 +942,8 @@ describe("Arca extend IPC", () => {
     const features = h.ipc.get("omnigent:get-desktop-features");
     const event = { sender: h.webContents, senderFrame: { url: serverUrl } };
     assert.deepEqual(
-      { ...features(event) },
+      // A copy in this realm: the handler's nested values come from the harness's context.
+      JSON.parse(JSON.stringify(features(event))),
       {
         databricksInternalFeatures: true,
         canExtendArca: true,
@@ -941,6 +955,7 @@ describe("Arca extend IPC", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
     assert.deepEqual(await extend(event, "overnight"), { ok: true, shutdownAt: null });
@@ -4116,8 +4131,66 @@ describe("browser conversation handoff", () => {
     // The window's current server, and one saved from an earlier connection.
     assert.equal(options.isKnownOrigin("http://localhost:6767"), true);
     assert.equal(options.isKnownOrigin("https://saved.example.com"), true);
-    assert.equal(options.isKnownOrigin("https://attacker.example"), false);
+    assert.equal(await options.isKnownOrigin("https://attacker.example"), false);
+    assert.equal(
+      await options.serverOriginFor("http://localhost:6767", undefined),
+      "http://localhost:6767",
+    );
     h.api.disposeAuth();
+  });
+
+  // Wiring only: the listener and the Databricks-host rule are stand-ins here, and are
+  // tested for real in desktopOpenServer.test.js and url.test.js.
+  it("takes a page on an account's shared host to the connected workspace its address names", async (t) => {
+    const front = "https://front.cloud.example";
+    const first = "https://workspace-1.cloud.example";
+    const second = "https://workspace-2.cloud.example";
+    const configs = {
+      [front]: { host_type: "unified", account_id: "account-a" },
+      [first]: { host_type: "workspace", account_id: "account-a", workspace_id: "111" },
+      [second]: { host_type: "workspace", account_id: "account-a", workspace_id: "222" },
+      // A shared host of an account the app has no workspace of.
+      "https://other.cloud.example": { host_type: "unified", account_id: "account-b" },
+    };
+    const asked = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      asked.push(String(url));
+      const config = configs[new URL(url).origin];
+      return new Response(JSON.stringify(config ?? {}), { status: config ? 200 : 404 });
+    };
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+    let options;
+    const h = loadNavigationHarness({
+      // One workspace has a window open; the other is only saved from an earlier connection.
+      serverUrl: `${first}/omnigent`,
+      savedServerUrl: `${second}/omnigent`,
+      isDatabricksHost: (origin) => /^https:\/\/[a-z0-9-]+\.cloud\.example$/.test(origin),
+      desktopOpenServer: async (given) => {
+        options = given;
+        return { port: 28417, close: async () => {} };
+      },
+    });
+    t.after(() => h.api.disposeAuth());
+    await h.api.startDesktopOpenListener();
+
+    assert.equal(await options.isKnownOrigin(front), true);
+    assert.equal(await options.serverOriginFor(front, `${front}/ml/c/abc?o=222`), second);
+    assert.equal(await options.serverOriginFor(front, `${front}/ml/c/abc?o=111`), first);
+    // The page names no workspace, or one the app isn't connected to.
+    for (const pageUrl of [undefined, `${front}/?o=333`]) {
+      // oxlint-disable-next-line no-await-in-loop -- one address at a time
+      assert.equal(await options.serverOriginFor(front, pageUrl), null, String(pageUrl));
+    }
+    // Another account's shared host, and a host the Databricks-host rule turns away, unasked.
+    assert.equal(await options.isKnownOrigin("https://other.cloud.example"), false);
+    assert.equal(await options.isKnownOrigin("https://front.elsewhere.example"), false);
+    assert.equal(
+      asked.some((url) => url.includes("elsewhere.example")),
+      false,
+    );
   });
 
   /** Start the listener with a short wait, and return what it hands to `openLink`. */
@@ -4341,7 +4414,7 @@ describe("floating panel wiring", () => {
   it("Find does nothing while a panel has focus, instead of searching the window behind", async (t) => {
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
-    // No composer has claimed the key in either window.
+    // No find in either page has claimed the key.
     const notClaimed = { executeJavaScript: async () => false };
     h.webContents.executeJavaScript = notClaimed.executeJavaScript;
     const panel = {
@@ -6104,6 +6177,7 @@ describe("browser-view teardown on server change (src/main.js)", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
   });
@@ -7807,6 +7881,88 @@ describe("SSH connect IPC", () => {
   });
 });
 
+describe("the SSH file access question", () => {
+  const server = "https://host.example/ml/omnigents";
+  // SSH would start here; failing it keeps the tests off the network.
+  const forwards = (tried = []) => ({
+    localSocket: async (destination) => {
+      tried.push(destination);
+      throw new Error("no SSH in tests");
+    },
+  });
+  const read = (h, hostId = "0123456789abcdef0123456789abcdef") =>
+    h.ipc.get("omnigent:workspace-socket-request")(
+      { sender: h.webContents, senderFrame: { url: server } },
+      {
+        hostId,
+        sshTarget: "devbox_alpha.ssh",
+        socketPath: "/tmp/omnigent-workspace-abc/workspace.sock",
+        path: "/omnigent.api.workspace.v1alpha1.WorkspaceService/ReadFile",
+        headers: {},
+        body: new Uint8Array(),
+      },
+    );
+  const savedSettings = (h) =>
+    fs.existsSync(h.settingsPath) ? JSON.parse(fs.readFileSync(h.settingsPath)) : {};
+
+  for (const [label, leave] of [
+    ["closed", (h) => (h.win.isDestroyed = () => true)],
+    ["moved to another server", (h) => h.api.setWindowServerUrl(h.win, "https://other.example/")],
+  ]) {
+    it(`saves nothing when Allow comes after its window ${label}`, async (t) => {
+      const h = loadNavigationHarness({ serverUrl: server, workspaceSshForwards: forwards() });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      const consent = Promise.withResolvers();
+      let asked = 0;
+      h.electron.dialog.showMessageBox = () => {
+        asked++;
+        return consent.promise;
+      };
+      const pending = read(h);
+      await until(() => asked === 1, "the question");
+      leave(h);
+      consent.resolve({ response: 1 });
+
+      await assert.rejects(pending, /not allowed/);
+      assert.equal(savedSettings(h).ssh_file_access_servers, undefined);
+    });
+  }
+
+  it("saves Allow for the server, asks none of its later hosts, and asks again once it is removed", async (t) => {
+    const tried = [];
+    const h = loadNavigationHarness({ serverUrl: server, workspaceSshForwards: forwards(tried) });
+    t.after(h.cleanup);
+    fs.writeFileSync(
+      h.settingsPath,
+      JSON.stringify({ ssh_file_access_servers: ["https://other.example/"] }),
+    );
+    h.api.registerIpc();
+    const questions = [];
+    let answer = 1;
+    h.electron.dialog.showMessageBox = async (_win, options) => {
+      questions.push([options.message, options.detail.split("\n")[0]]);
+      return { response: answer };
+    };
+
+    await assert.rejects(read(h, "a".repeat(32)));
+    assert.deepEqual(questions, [
+      ["Read session files over SSH for host.example?", `Server: ${server}`],
+    ]);
+    assert.deepEqual(savedSettings(h).ssh_file_access_servers, ["https://other.example/", server]);
+
+    await assert.rejects(read(h, "b".repeat(32)));
+    assert.equal(questions.length, 1, "the saved Allow covers the server's next host");
+    assert.deepEqual(tried, ["devbox_alpha.ssh", "devbox_alpha.ssh"], "each host is still probed");
+
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ ssh_file_access_servers: [] }));
+    answer = 0;
+    await assert.rejects(read(h, "c".repeat(32)), /not allowed/);
+    assert.equal(questions.length, 2, "removing the server asks again, with no restart");
+    assert.equal(tried.length, 2, "and no SSH runs after Not now");
+  });
+});
+
 describe("localhost previews for hosts reached over SSH", () => {
   const server = "https://host.example/ml/omnigents";
   const hostId = "0123456789abcdef0123456789abcdef";
@@ -8058,6 +8214,43 @@ describe("main-owned local host eligibility", () => {
         .hostIsThisMachine,
       false,
     );
+  });
+});
+
+describe("Terminal local paths host check", () => {
+  it("answers changed when enrollment ends during the stat, inside the host cache window", async (t) => {
+    const serverUrl = "https://server.example";
+    const dropped = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-drop-")), "a.txt");
+    fs.writeFileSync(dropped, "x");
+    t.after(() => fs.rmSync(path.dirname(dropped), { recursive: true, force: true }));
+    let enrolled = true;
+    const h = loadNavigationHarness({
+      serverUrl,
+      // The clock never moves, so a cached answer would still be fresh at the second check.
+      localHostNow: () => 0,
+      localHostCli: {
+        readLocalHostId: () => "local",
+        liveDaemonRecordFor: () => {
+          const record = enrolled ? { host_id: "local" } : null;
+          // The host leaves the server right after the first check, while main stats the item.
+          enrolled = false;
+          return record;
+        },
+      },
+    });
+    t.after(h.cleanup);
+    h.webContents.mainFrame ??= { url: `${serverUrl}/c/conv_1` };
+    h.api.registerIpc();
+    const ask = h.ipc.get("omnigent:terminal-local-paths");
+    const event = { sender: h.webContents, senderFrame: h.webContents.mainFrame };
+
+    const answer = await ask(event, {
+      requestId: "drop-1",
+      sessionHostId: "local",
+      paths: [dropped],
+    });
+
+    assert.deepEqual(JSON.parse(JSON.stringify(answer)), { ok: false, refused: "changed" });
   });
 });
 

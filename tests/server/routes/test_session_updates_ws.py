@@ -26,13 +26,16 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import omnigent.server.routes.sessions as sessions_routes
+from omnigent.db.utils import get_or_create_engine
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests._helpers.websocket import receive_json_before
+from tests.server.test_session_read_checkout_budget import meter_engine
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -136,6 +139,7 @@ def _seed_session(
     *,
     owner: str,
     title: str,
+    runner_id: str | None = None,
 ) -> str:
     """Create a session-shaped conversation (non-null ``agent_id``) owned
     by ``owner`` and return its id."""
@@ -149,7 +153,7 @@ def _seed_session(
             bundle_location="087b7cb7ac30abf4debfaa578d052ec6/bundle",
         )
     conv = conversation_store.create_conversation(
-        title=title, agent_id="087b7cb7ac30abf4debfaa578d052ec6"
+        title=title, agent_id="087b7cb7ac30abf4debfaa578d052ec6", runner_id=runner_id
     )
     permission_store.ensure_user(owner)
     permission_store.grant(owner, conv.id, LEVEL_OWNER)
@@ -199,17 +203,34 @@ def test_timed_receive_cancels_an_idle_read_without_losing_the_socket(
 
 
 def test_watch_returns_snapshot_of_accessible_sessions(
-    app: FastAPI, stores, debug_log_rows: list[dict[str, Any]]
+    app: FastAPI,
+    stores,
+    debug_log_rows: list[dict[str, Any]],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A ``watch`` for owned ids returns a snapshot containing exactly
     those sessions, with their persisted titles."""
     s1 = _seed_session(stores, owner=ALICE, title="first")
     s2 = _seed_session(stores, owner=ALICE, title="second")
+    # Keep the 4s background rescan out of the single-tick checkout budget under CI load.
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
     with TestClient(app).websocket_connect(
         "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
     ) as ws:
-        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1, s2]}))
-        snapshot = _recv_until(ws, {"snapshot"})
+        # Guard checkout fan-out that is invisible in an otherwise correct snapshot.
+        with (
+            meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+            recorded_statements(db_uri) as statements,
+        ):
+            ws.send_text(json.dumps({"type": "watch", "session_ids": [s1, s2]}))
+            snapshot = _recv_until(ws, {"snapshot"})
+        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        print(f"updates tick: {len(selects)} SELECTs, {meter.checkouts} checkouts")
+        # Concurrent enrichments remain outside the serial read scope.
+        assert 1 <= meter.checkouts <= 7, (len(selects), meter.checkouts)
+        # Allow the optional initialization reads seen in a standalone run.
+        assert 1 <= len(selects) <= 15
         items = {item["id"]: item for item in snapshot["items"]}  # type: ignore[index]
         # Both watched, owned sessions are present — proves the snapshot
         # reads real conversation rows for exactly the watched ids.
@@ -970,9 +991,10 @@ def test_pull_requests_a_side_chat_reports_are_linked_to_its_editable_sources(
 
 
 def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
-    stores, liveness_state, comment_store, db_uri: str
+    stores, liveness_state, comment_store, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Never-imported sessions and stale open PRs are refreshed; fresh ones are not."""
+    """Never-imported sessions and stale open PRs are refreshed when this replica
+    holds their runner; fresh ones, and sessions whose runner is elsewhere, are not."""
     import time
 
     from omnigent.server.session_pull_requests import PullRequestRefresher
@@ -1004,9 +1026,17 @@ def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
         ),
         prefix="/v1",
     )
+
+    class _RunnerRouter:
+        def runner_is_online(self, runner_id: str) -> bool:
+            return runner_id == "runner-here"
+
+    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: _RunnerRouter())
     never_imported, fresh, stale = (
-        _seed_session(stores, owner=ALICE, title=title) for title in ("new", "fresh", "stale")
+        _seed_session(stores, owner=ALICE, title=title, runner_id="runner-here")
+        for title in ("new", "fresh", "stale")
     )
+    elsewhere = _seed_session(stores, owner=ALICE, title="elsewhere", runner_id="runner-away")
     url = "https://github.com/example/one/pull/42"
     report = PullRequestReport(
         url=url,
@@ -1032,6 +1062,7 @@ def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
     items = {item["id"]: item for item in listed.json()["data"]}
     assert items[never_imported]["pull_requests_synced"] is False
     assert items[fresh]["pull_requests_synced"] is True
+    assert items[elsewhere]["pull_requests_synced"] is False
     assert sorted(spy.requested) == sorted([never_imported, stale])
 
 
