@@ -709,6 +709,58 @@ def test_ask_on_scheduled_task_change_asks_for_create_with_preview(data_name: st
     assert "Task permission setting: agent default (no task override)" in result["reason"]
 
 
+_DEFAULT_PROJECT_LINE = (
+    "Project: Omnigent Automation (default if the server supports automation projects;"
+    " ask the agent for another project or none)"
+)
+
+
+@pytest.mark.parametrize(
+    ("extra", "names_default"),
+    [
+        ({}, True),
+        ({"session_mode": "continue"}, True),
+        ({"project_name": "Triage"}, False),
+        ({"project_id": "proj_1"}, False),
+        ({"project_id": None}, False),
+        ({"session_mode": "continue", "session_id": "conv_1"}, False),
+        ({"session_id": None}, True),
+    ],
+    ids=[
+        "no-project",
+        "continue-new",
+        "by-name",
+        "by-id",
+        "opted-out",
+        "continues-a-session",
+        "null-session-id",
+    ],
+)
+def test_create_approval_names_the_default_project(
+    extra: dict[str, object], names_default: bool
+) -> None:
+    """The person approving sees where runs go when the agent names no project."""
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_create",
+            "data": {
+                "arguments": {
+                    "name": "nightly triage",
+                    "prompt": "Triage new issues.",
+                    "permission_mode": None,
+                    "rrule": "FREQ=DAILY;BYHOUR=9",
+                    **extra,
+                },
+            },
+        }
+    )
+    assert result["result"] == "ASK"
+    assert (_DEFAULT_PROJECT_LINE in result["reason"].splitlines()) is names_default
+
+
 def _reminder_review(arguments: dict[str, object], policy: str = "ask_on_scheduled_task_change"):
     from omnigent.policies.builtins import safety
 
@@ -781,6 +833,36 @@ def test_reminder_approval_shows_the_resolved_time_whatever_the_raw_text() -> No
     assert other["result"] == "ASK", other
     assert f"set a reminder for this session {_resolved_minute(tokyo)}." in other["reason"]
     assert shown not in other["reason"]
+
+
+def test_the_native_review_runs_a_valid_reminder_and_still_asks_for_a_scheduled_task() -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change_except_reminders
+
+    policy = "ask_on_scheduled_task_change_except_reminders"
+    local, _ = _nine_am_pacific_two_days_out()
+    for timing in ({"delay_seconds": 2700}, {"at": local.isoformat()}):
+        assert _reminder_review({"message": "Check CI.", **timing}, policy) == {"result": "ALLOW"}
+    # The same validation still refuses a malformed reminder.
+    missing = _reminder_review({"message": None, "delay_seconds": 2700}, policy)
+    assert missing["result"] == "DENY" and "reminder message" in missing["reason"]
+    late = _reminder_review({"message": "ping", "at": "tomorrow"}, policy)
+    assert late["result"] == "DENY" and "not an ISO-8601" in late["reason"]
+    create = ask_on_scheduled_task_change_except_reminders(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_create",
+            "data": {
+                "arguments": {
+                    "name": "nightly triage",
+                    "prompt": "Triage new issues.",
+                    "permission_mode": None,
+                    "rrule": "FREQ=DAILY;BYHOUR=9",
+                },
+            },
+        }
+    )
+    assert create["result"] == "ASK"
+    assert "nightly triage" in create["reason"]
 
 
 @pytest.mark.parametrize("policy", _REMINDER_POLICIES)
