@@ -26,6 +26,10 @@ permissions:
 jobs:
   monitor:
     name: monitor nightly result
+    # This job only files/closes tracking issues, so it has nothing to do in a
+    # repository with Issues turned off (forks have them off by default) and
+    # would fail on the first issues API call.
+    if: github.event.repository.has_issues
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

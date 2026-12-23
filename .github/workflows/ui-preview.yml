@@ -92,8 +92,11 @@ permissions: {}
 
 jobs:
   notify:
+    # Upstream only: previews deploy to upstream's Databricks workspace, whose
+    # credentials forks don't have (every fork push to web/** would fail).
     if: >-
-      github.event_name != 'push'
+      github.repository == 'omnigent-ai/omnigent'
+      && github.event_name != 'push'
       && github.event.action != 'closed'
       && contains(github.event.pull_request.labels.*.name, 'ui-preview')
       && github.event.pull_request.draft == false
@@ -130,12 +133,16 @@ jobs:
           fi
 
   build:
+    # Upstream only (see notify); deploy needs build, so it is skipped too.
     if: >-
-      github.event_name == 'push'
-      || (
-        github.event.action != 'closed'
-        && contains(github.event.pull_request.labels.*.name, 'ui-preview')
-        && github.event.pull_request.draft == false
+      github.repository == 'omnigent-ai/omnigent'
+      && (
+        github.event_name == 'push'
+        || (
+          github.event.action != 'closed'
+          && contains(github.event.pull_request.labels.*.name, 'ui-preview')
+          && github.event.pull_request.draft == false
+        )
       )
     runs-on: ubuntu-24.04
     permissions:
@@ -611,10 +618,13 @@ jobs:
     # and workspace files forever. Run on every close; the delete step is a cheap
     # no-op (one existence check) for PRs that never had a preview.
     if: >-
-      github.event_name == 'workflow_dispatch'
-      || (
-        github.event_name != 'push'
-        && github.event.action == 'closed'
+      github.repository == 'omnigent-ai/omnigent'
+      && (
+        github.event_name == 'workflow_dispatch'
+        || (
+          github.event_name != 'push'
+          && github.event.action == 'closed'
+        )
       )
     runs-on: ubuntu-24.04
     permissions:

@@ -83,12 +83,22 @@ jobs:
       - name: Resolve latest final tag
         id: tag
         shell: bash
+        env:
+          IS_UPSTREAM: ${{ github.repository == 'omnigent-ai/omnigent' }}
         run: |
-          # Latest final (non-prerelease) tag by version sort.
+          # Latest final (non-prerelease) tag by version sort. `|| true`: with
+          # pipefail, a grep that matches nothing would otherwise fail the step
+          # before the empty-tag check below can explain why.
           tag=$(git tag --sort=-v:refname \
-            | grep -viE '(^|[^a-z])(rc|dev|pre)[0-9]' \
+            | { grep -viE '(^|[^a-z])(rc|dev|pre)[0-9]' || true; } \
             | head -1)
           if [ -z "$tag" ]; then
+            # Forks don't inherit upstream's release tags, so there is no old
+            # build to test against: skip the compat smoke instead of failing.
+            if [ "$IS_UPSTREAM" != "true" ]; then
+              echo "::notice::No stable release tag in this repository (forks don't copy upstream tags); skipping compat smoke."
+              exit 0
+            fi
             echo "No stable release tag found" >&2; exit 1
           fi
           echo "latest_tag=$tag" >> "$GITHUB_OUTPUT"
@@ -97,6 +107,7 @@ jobs:
   compat-smoke-config1:
     name: "Compat smoke – Config 1 (new server / old runner ${{ needs.resolve-latest.outputs.latest_tag }})"
     needs: resolve-latest
+    if: needs.resolve-latest.outputs.latest_tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -113,6 +124,7 @@ jobs:
   compat-smoke-config2:
     name: "Compat smoke – Config 2 (new runner / old server ${{ needs.resolve-latest.outputs.latest_tag }})"
     needs: resolve-latest
+    if: needs.resolve-latest.outputs.latest_tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -129,6 +141,7 @@ jobs:
   compat-smoke-ui-config-a:
     name: "Compat smoke – UI Config A (new SPA / old server ${{ needs.resolve-latest.outputs.latest_tag }})"
     needs: resolve-latest
+    if: needs.resolve-latest.outputs.latest_tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -145,6 +158,7 @@ jobs:
   compat-smoke-ui-config-b:
     name: "Compat smoke – UI Config B (old SPA ${{ needs.resolve-latest.outputs.latest_tag }} / new server)"
     needs: resolve-latest
+    if: needs.resolve-latest.outputs.latest_tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -192,6 +206,8 @@ jobs:
   backcompat-e2e:
     name: Backcompat e2e (server ${{ matrix.server }} / runner ${{ matrix.runner }}, shard ${{ matrix.shard_id }}/${{ matrix.num_shards }})
     needs: setup
+    # An empty matrix (no release tags, as in a fork) fails the run outright.
+    if: needs.setup.outputs.e2e_matrix != '{"include":[]}'
     runs-on: ubuntu-24.04
     # Job-level cap (composite run steps can't set timeout-minutes); mirrors
     # e2e.yml's ~30-min test budget + setup + up to two old-build installs.
@@ -231,6 +247,7 @@ jobs:
   backcompat-integration:
     name: Backcompat integration (server ${{ matrix.server }} / runner ${{ matrix.runner }}, ${{ matrix.harness }})
     needs: setup
+    if: needs.setup.outputs.integration_matrix != '{"include":[]}'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -282,6 +299,7 @@ jobs:
   backcompat-e2e-ui:
     name: "Backcompat e2e-ui (Config ${{ matrix.config }}: ${{ matrix.config == 'A' && matrix.server || matrix.ui }}, shard ${{ matrix.shard_id }}/${{ matrix.num_shards }})"
     needs: setup-ui
+    if: needs.setup-ui.outputs.ui_matrix != '{"include":[]}'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
