@@ -315,10 +315,10 @@ jobs:
     name: macOS Seatbelt containment
     needs: scope
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.backend == 'true' }}
-    runs-on: macos-15
-    # The timeout also covers the wait for a macOS runner, which in forks
-    # often exceeds 15 minutes before the job starts.
-    timeout-minutes: ${{ github.repository == 'omnigent-ai/omnigent' && 15 || 45 }}
+    # Forks run on Intel: GitHub often can't find an arm64 macOS runner for them
+    # and cancels the job unstarted ("not acquired by Runner").
+    runs-on: ${{ github.repository == 'omnigent-ai/omnigent' && 'macos-15' || 'macos-15-intel' }}
+    timeout-minutes: 15
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
