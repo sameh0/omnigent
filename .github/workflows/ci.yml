@@ -314,10 +314,10 @@ jobs:
   seatbelt-containment:
     name: macOS Seatbelt containment
     needs: scope
-    if: ${{ !github.event.pull_request.draft && needs.scope.outputs.backend == 'true' }}
-    # Forks run on Intel: GitHub often can't find an arm64 macOS runner for them
-    # and cancels the job unstarted ("not acquired by Runner").
-    runs-on: ${{ github.repository == 'omnigent-ai/omnigent' && 'macos-15' || 'macos-15-intel' }}
+    # Upstream only: GitHub often finds no free macOS runner for a fork and
+    # cancels the job unstarted. CI result is told so through SEATBELT_SELECTED.
+    if: ${{ github.repository == 'omnigent-ai/omnigent' && !github.event.pull_request.draft && needs.scope.outputs.backend == 'true' }}
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
       - name: Check out repo
@@ -690,6 +690,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           IS_DRAFT: ${{ github.event.pull_request.draft }}
+          SEATBELT_SELECTED: ${{ github.repository == 'omnigent-ai/omnigent' }}
         run: python3 .github/scripts/ci/require_results.py ci
 
   coverage-report:

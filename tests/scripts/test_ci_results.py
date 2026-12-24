@@ -25,8 +25,10 @@ CI_JOBS = (
 UI_JOBS = ("build-sidecar", "e2e-ui", "browser-contract")
 
 
-def run_result(suite, needs, *, draft=False, event=None):
+def run_result(suite, needs, *, draft=False, event=None, extra_env=None):
     env = dict(os.environ, NEEDS=json.dumps(needs), IS_DRAFT=str(draft).lower())
+    env.pop("SEATBELT_SELECTED", None)
+    env.update(extra_env or {})
     if event is None:
         env.pop("EVENT_NAME", None)
     else:
@@ -83,6 +85,15 @@ def test_selected_consumer_must_succeed(suite, job, profile, result):
     process = run_result(suite, needs)
     assert process.returncode == 1
     assert job in process.stdout
+
+
+def test_fork_does_not_require_the_skipped_macos_job():
+    needs = full_needs("ci")
+    needs["seatbelt-containment"]["result"] = "skipped"
+    assert run_result("ci", needs).returncode == 1
+    process = run_result("ci", needs, extra_env={"SEATBELT_SELECTED": "false"})
+    assert process.returncode == 0, process.stdout
+    assert "seatbelt-containment: skipped (selected=False)" in process.stdout
 
 
 @pytest.mark.parametrize(
